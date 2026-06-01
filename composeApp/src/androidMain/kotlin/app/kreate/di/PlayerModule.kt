@@ -37,7 +37,8 @@
   import app.kreate.database.models.Format
   import co.touchlab.kermit.Logger
   import io.ktor.client.HttpClient
-  import io.ktor.client.request.head
+  import io.ktor.client.request.get
+  import io.ktor.client.request.headers
   import io.ktor.http.URLBuilder
   import io.ktor.http.isSuccess
   import io.ktor.http.parseQueryString
@@ -261,25 +262,26 @@
    * attempt to a new googlevideo.com server occasionally triggers this; a
    * single retry on the same (now warmed-up) TLS session succeeds.
    */
-  private suspend fun validateStreamUrl( streamUrl: String ): Boolean {
-      // Probe with a small initial range to avoid downloading large data during validation
-      val probeUrl = "${streamUrl}&range=0-${CHUNK_LENGTH}"
+  private suspend fun validateStreamUrl(streamUrl: String): Boolean {
       repeat(2) { attempt ->
           try {
-              val status = client.head( probeUrl ).status
-              if( status.isSuccess() ) {
-                  logger.d { "Stream url validated successfully" }
-                  return true
-              } else {
-                  logger.w { "Stream url validation returns code ${status.value} - ${status.description}" }
-                  return false
+              val response = client.get(streamUrl) {
+                  headers {
+                      append(io.ktor.http.HttpHeaders.Range, "bytes=0-1023")
+                  }
               }
-          } catch( e: Exception ) {
-              if( attempt == 0 ) {
-                  // Android 7 TLS "Bad file descriptor" transient failure — retry once
+              val code = response.status.value
+              if (code == 200 || code == 206) {
+                  logger.d { "Stream URL validated: $code" }
+                  return true
+              }
+              logger.w { "Stream URL rejected: $code" }
+              return false
+          } catch (e: Exception) {
+              if (attempt == 0) {
                   logger.w { "validateStreamUrl attempt 1 failed (${e.message}), retrying..." }
               } else {
-                  logger.e( "validateStreamUrl retry also failed, treating url as invalid", e )
+                  logger.e("validateStreamUrl retry failed", e)
               }
           }
       }
@@ -499,9 +501,9 @@
               // IOS: request everything from the current position to end-of-file in one shot.
               // WEB_REMIX: standard 512 KB chunks (or full file when queryInChunks=false).
               val chunkLen = when {
-                  isIosUrl     -> cache.contentLength - position
+                  isIosUrl      -> CHUNK_LENGTH
                   queryInChunks -> CHUNK_LENGTH
-                  else         -> cache.contentLength
+                  else          -> cache.contentLength
               }
                 // YouTube CDN sets rqh=1 (range-query-hash required): HTTP Range headers
                 // are rejected for non-zero start positions.  Only a request starting at
