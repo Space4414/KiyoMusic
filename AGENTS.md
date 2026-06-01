@@ -65,3 +65,20 @@ future agents must respect. Read this before touching any playback or network co
 - Changes to player/network code on Android must not break the iOS/desktop
   source-set equivalents (`iosMain`, `desktopMain`).
 - Never use shell metacharacters in commit messages when committing via the GitHub REST API.
+---
+
+## Session — IOS rqh=1 403 fix
+
+### Root cause
+PlayerModule.kt line ~502: isIosUrl -> cache.contentLength - position
+On first request (position=0) this sends the full file as a single range GET.
+IOS CDN (rqh=1) rejects large ranges with 403.
+Fix: use CHUNK_LENGTH for IOS same as WEB_REMIX.
+
+validateStreamUrl() used HEAD which always returns 200 for IOS even when GET 403s.
+Fix: use GET with Range: bytes=0-1023 header.
+
+### Must not be touched
+- Login/cookie/auth files
+- Dependency versions
+- ExoPlayer/media3
