@@ -82,3 +82,37 @@ Fix: use GET with Range: bytes=0-1023 header.
 - Login/cookie/auth files
 - Dependency versions
 - ExoPlayer/media3
+
+## Session 2 fix — IOS rqh=1 chunk-1 HTTP 416
+
+### Root cause
+PlayerModule.kt resolver: IOS CDN carries `rqh=1` (range-query-hash).
+- Chunk 0 (`&range=0-524287`) → HTTP 206 ✅
+- Chunk 1 (`&range=524288-1048575`) → HTTP 416 ❌ (CDN demands a per-session
+  challenge token in every non-zero-start range request; ExoPlayer never
+  supplies it).  After ~1 minute of playback ExoPlayer retries indefinitely,
+  producing ENOENT: `<videoId>` crashes in ProgressiveMediaPeriod.
+
+The WEB_REMIX player API consistently returns ~2090-byte responses (no stream
+URLs) for this device/account.  The app always falls back to IOS context
+(~14767-byte response with valid URLs), so the IOS CDN path is always used.
+
+### Fix (commit d0d8a53)
+In the resolver (`PlayerModule.kt` ~line 501): **omit `&range=` entirely for
+IOS URLs.**  The CDN treats a bare GET as a plain progressive download and
+streams the full audio file in one HTTP connection without any rqh challenge.
+ExoPlayer's CacheDataSink writes every 512-KB span to the player cache as bytes
+arrive.  The `isCached()` guard at the top of the resolver returns `true` for
+span 2+ so they are served from cache — the CDN is hit only once per song.
+
+Set `position=0` / `uriPositionOffset=0` so ExoPlayer's `HttpDataSource`
+computes `httpRangePosition = position − uriPositionOffset = 0` and also omits
+the HTTP `Range` header (which would re-trigger rqh=1 on the CDN).
+
+Non-IOS (WEB_REMIX) URLs: unchanged — still use `&range=` URL param with
+`position=uriPositionOffset=chunkStart` chunked streaming.
+
+### Must not be touched
+- Login/cookie/auth files
+- Dependency versions
+- ExoPlayer/media3
