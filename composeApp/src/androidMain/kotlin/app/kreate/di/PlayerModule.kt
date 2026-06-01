@@ -498,43 +498,48 @@
               } else {
                   YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated( songId, cache.playableUrl )
               }
-              // IOS: request everything from the current position to end-of-file in one shot.
-              // WEB_REMIX: standard 512 KB chunks (or full file when queryInChunks=false).
-              val chunkLen = when {
-                  isIosUrl      -> CHUNK_LENGTH
-                  queryInChunks -> CHUNK_LENGTH
-                  else          -> cache.contentLength
+              if (isIosUrl) {
+                  // IOS CDN carries rqh=1 (range-query-hash required).  Any &range=
+                  // query parameter whose start offset > 0 triggers a challenge-response
+                  // protocol that ExoPlayer never implements: the CDN returns HTTP 416
+                  // for every non-zero-start chunk, causing ENOENT crashes after ~1 min.
+                  //
+                  // Fix: omit &range= from the URL entirely so the CDN treats the request
+                  // as a plain progressive download and streams the full audio file in one
+                  // HTTP connection — no challenge token required.
+                  //
+                  // ExoPlayer's inner CacheDataSource downloads this single connection in
+                  // one pass, writing every 512-KB span into the player cache as it arrives.
+                  // The isCached() guard at the top of this resolver then returns true for
+                  // span 2+ and serves them from cache without a second CDN request, so
+                  // the rqh=1 challenge is never triggered again.
+                  //
+                  // position=0 / uriPositionOffset=0: HttpDataSource computes
+                  //   httpRangePosition = position - uriPositionOffset = 0
+                  // so it omits the HTTP Range header (an explicit Range header would also
+                  // re-trigger the rqh=1 challenge on the CDN side).
+                  dataSpec.buildUpon()
+                      .setUri(deobUrl.toUri())
+                      .setPosition(0L)
+                      .setUriPositionOffset(0L)
+                      .setLength(cache.contentLength)
+                      .build()
+              } else {
+                  // WEB_REMIX / non-IOS: normal chunked streaming.
+                  // Append &range=start-end as a URL query param and set
+                  // position=uriPositionOffset=chunkStart so HttpDataSource
+                  // computes httpRangePosition = 0 and omits the HTTP Range header.
+                  val chunkStart = position
+                  val chunkLen   = if (queryInChunks) CHUNK_LENGTH else cache.contentLength
+                  val chunkEnd   = minOf(chunkStart + chunkLen - 1L, cache.contentLength - 1L)
+                  val actualLen  = chunkEnd - chunkStart + 1L
+                  dataSpec.buildUpon()
+                      .setUri("${deobUrl}&cpn=${cache.cpn}&range=${chunkStart}-${chunkEnd}".toUri())
+                      .setPosition(chunkStart)
+                      .setUriPositionOffset(chunkStart)
+                      .setLength(actualLen)
+                      .build()
               }
-                // YouTube CDN sets rqh=1 (range-query-hash required): HTTP Range headers
-                // are rejected for non-zero start positions.  Only a request starting at
-                // byte 0 survives via HTTP Range header; every subsequent chunk must encode
-                // its byte range as a URL query parameter (&range=START-END) instead.
-                //
-                // Fix: for every chunk, append &range=chunkStart-chunkEnd to the URL, then
-                // set both position and uriPositionOffset to chunkStart so that OkHttp
-                // computes:  httpRangePosition = position - uriPositionOffset = 0
-                // and therefore sends NO HTTP Range header.  The CDN serves the correct
-                // bytes via the URL parameter, and ExoPlayer/CacheDataSource store them at
-                // the right absolute offset (chunkStart) in the playback stream.
-                val chunkStart = position           // absolute byte offset in the stream
-                // Cap chunkEnd at contentLength-1 to prevent an out-of-bounds range that
-                // would cause HTTP 416 when position + chunkLen exceeds the file size.
-                val chunkEnd   = minOf(chunkStart + chunkLen - 1L, cache.contentLength - 1L)
-                val actualLen  = chunkEnd - chunkStart + 1L
-                // IOS stream URLs (c=IOS) reject the `cpn` (Client Playback Nonce)
-                // parameter — it is a WEB-client session tracking param and causes HTTP 403
-                // on IOS CDN validation.  WEB_REMIX URLs expect it for session affinity.
-                val uri = if( isIosUrl ) {
-                    "${deobUrl}&range=${chunkStart}-${chunkEnd}".toUri()
-                } else {
-                    "${deobUrl}&cpn=${cache.cpn}&range=${chunkStart}-${chunkEnd}".toUri()
-                }
-                dataSpec.buildUpon()
-                    .setUri( uri )
-                    .setPosition( chunkStart )
-                    .setUriPositionOffset( chunkStart )
-                    .setLength( actualLen )
-                    .build()
             }
       }
   //</editor-fold>
