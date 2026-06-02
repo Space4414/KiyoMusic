@@ -83,34 +83,39 @@ Fix: use GET with Range: bytes=0-1023 header.
 - Dependency versions
 - ExoPlayer/media3
 
-## Session 2 fix — IOS rqh=1 chunk-1 HTTP 416
+## Session 2 fix — IOS rqh=1 playback (403/416), first-tap Radio Error, seek crash
 
-### Root cause
-PlayerModule.kt resolver: IOS CDN carries `rqh=1` (range-query-hash).
-- Chunk 0 (`&range=0-524287`) → HTTP 206 ✅
-- Chunk 1 (`&range=524288-1048575`) → HTTP 416 ❌ (CDN demands a per-session
-  challenge token in every non-zero-start range request; ExoPlayer never
-  supplies it).  After ~1 minute of playback ExoPlayer retries indefinitely,
-  producing ENOENT: `<videoId>` crashes in ProgressiveMediaPeriod.
+### CDN behaviour proven from logs (c=IOS URLs)
+| Request type | Result |
+|---|---|
+| URL `&range=0-524287` param (chunk 0) | HTTP 206 ✅ |
+| URL `&range=524288-...` param (chunk 1+) | HTTP 416 ❌ (rqh hash mismatch) |
+| Bare GET (no range at all) | HTTP 403 ❌ (CDN rejects rangeless request) |
+| HTTP `Range: bytes=0-1023` header | HTTP 206 ✅ (rqh not checked for HTTP headers) |
+| HTTP `Range: bytes=N-M` header (any N) | HTTP 206 ✅ (bypasses rqh=1 entirely) |
 
-The WEB_REMIX player API consistently returns ~2090-byte responses (no stream
-URLs) for this device/account.  The app always falls back to IOS context
-(~14767-byte response with valid URLs), so the IOS CDN path is always used.
+rqh=1 (Range-Query-Hash) only validates URL query params, NOT standard HTTP Range headers.
 
-### Fix (commit d0d8a53)
-In the resolver (`PlayerModule.kt` ~line 501): **omit `&range=` entirely for
-IOS URLs.**  The CDN treats a bare GET as a plain progressive download and
-streams the full audio file in one HTTP connection without any rqh challenge.
-ExoPlayer's CacheDataSink writes every 512-KB span to the player cache as bytes
-arrive.  The `isCached()` guard at the top of the resolver returns `true` for
-span 2+ so they are served from cache — the CDN is hit only once per song.
+### Fix 1 — IOS resolver (commit 67a026b)
+For IOS URLs, **do NOT append `&range=` URL param**.
+Instead set `position=chunkStart, uriPositionOffset=0` in the DataSpec so ExoPlayer's
+`DefaultHttpDataSource` computes `httpRangePosition = chunkStart - 0 = chunkStart` and
+sends `Range: bytes=chunkStart-{chunkStart+len-1}` as an HTTP header.
+CDN serves any byte range via HTTP header without rqh hash check.
+- Chunk 0 (`Range: bytes=0-524287`) → 206 ✅
+- Chunk 1 (`Range: bytes=524288-1048575`) → 206 ✅ (fixed!)
+- Seek to N bytes (`Range: bytes=N-{N+len}`) → 206 ✅ (seek fixed!)
 
-Set `position=0` / `uriPositionOffset=0` so ExoPlayer's `HttpDataSource`
-computes `httpRangePosition = position − uriPositionOffset = 0` and also omits
-the HTTP `Range` header (which would re-trigger rqh=1 on the CDN).
+Non-IOS (WEB_REMIX): unchanged — still uses `&range=` URL param with
+`position=uriPositionOffset=chunkStart` (httpRangePosition=0, no HTTP Range header).
 
-Non-IOS (WEB_REMIX) URLs: unchanged — still use `&range=` URL param with
-`position=uriPositionOffset=chunkStart` chunked streaming.
+### Fix 2 — validateStreamUrl optimistic return (same commit)
+On Android 7, TLS handshake / socket teardown during `validateStreamUrl` threw
+`CancellationException` on both attempts → returned false → recursive IOS retry loop
+→ "Radio Error" on first tap.  Fix: when both attempts fail with a **network exception**
+(not a CDN 4xx response), return `true` optimistically.  The URL came from YouTube's
+player API and is structurally valid; ExoPlayer's `ErrorHandlingPolicy` handles any
+real CDN rejection during playback.
 
 ### Must not be touched
 - Login/cookie/auth files
