@@ -153,9 +153,15 @@
               .onSuccess{
                   logger.v { "${videoId}'s information successfully found and parsed" }
 
-                  Database.upsert( it )
-
-                  logger.d { "${videoId}'s information successfully upserted to the database" }
+                  try {
+                      Database.upsert( it )
+                      logger.d { "${videoId}'s information successfully upserted to the database" }
+                  } catch ( e: Exception ) {
+                      // FK constraint can fire when a parent row (artist/album) does not
+                      // exist yet.  Song metadata is non-critical; swallow and let the
+                      // next play attempt retry.
+                      logger.e( "DB upsert skipped for ${videoId} (FK constraint?)", e )
+                  }
               }
               .onFailure {
                   logger.e( "failed to upsert ${videoId}'s information to database", it )
@@ -180,23 +186,30 @@
           // is in the database before continuing
           databaseWorker.join()
 
-          Database.asyncTransaction {
-              formatTable.upsert(
-                  Format(
-                      videoId,
-                      format.itag.toInt(),
-                      format.mimeType,
-                      format.bitrate.toLong(),
-                      format.contentLength?.toLong(),
-                      format.lastModified.toLong(),
-                      format.loudnessDb
+          try {
+              Database.asyncTransaction {
+                  formatTable.upsert(
+                      Format(
+                          videoId,
+                          format.itag.toInt(),
+                          format.mimeType,
+                          format.bitrate.toLong(),
+                          format.contentLength?.toLong(),
+                          format.lastModified.toLong(),
+                          format.loudnessDb
+                      )
                   )
-              )
 
-              logger.d { "${videoId} is successfully upserted to the database" }
+                  logger.d { "${videoId} is successfully upserted to the database" }
 
-              // Format must be added successfully before setting variable
-              justInserted.set( videoId )
+                  // Format must be added successfully before setting variable
+                  justInserted.set( videoId )
+              }
+          } catch ( e: Exception ) {
+              // FK constraint fires when the parent song row was not inserted yet
+              // (e.g. songBasicInfo network failure).  Format metadata is non-critical
+              // for playback; swallow and allow retry on next play.
+              logger.e( "Format upsert skipped for ${videoId} (FK constraint?)", e )
           }
       }
   }
@@ -642,7 +655,12 @@
               resolvingFactory,
               DefaultExtractorsFactory()
           )
-          datasourceFactory.setLoadErrorHandlingPolicy( ErrorHandlingPolicy() )
+          datasourceFactory.setLoadErrorHandlingPolicy(
+                ErrorHandlingPolicy { songId ->
+                    logger.w { "CDN 403 mid-playback for $songId, evicting stream URL cache for token refresh" }
+                    clearCachedStreamUrlOf(songId)
+                }
+            )
           val audioAttributes = AudioAttributes.Builder()
               .setUsage( C.USAGE_MEDIA )
               .setContentType( C.AUDIO_CONTENT_TYPE_MUSIC )
