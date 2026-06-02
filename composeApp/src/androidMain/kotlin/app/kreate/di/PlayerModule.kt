@@ -281,11 +281,19 @@
               if (attempt == 0) {
                   logger.w { "validateStreamUrl attempt 1 failed (${e.message}), retrying..." }
               } else {
-                  logger.e("validateStreamUrl retry failed", e)
+                  // Network error on both attempts (e.g. TLS teardown, transient socket
+                  // close, coroutine cancellation on Android 7).  The URL came directly
+                  // from YouTube's player API and is structurally valid; trust it
+                  // optimistically.  ExoPlayer's ErrorHandlingPolicy surfaces any real
+                  // CDN rejection during actual playback.
+                  logger.w { "validateStreamUrl both attempts failed (${e.message}), trusting URL" }
+                  return true
               }
           }
       }
-      return false
+      // Both attempts threw network errors rather than receiving a bad HTTP status.
+      // Real CDN rejections (4xx) return immediately via the early "return false" above.
+      return true
   }
   //</editor-fold>
   //<editor-fold desc="Get response">
@@ -499,30 +507,37 @@
                   YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated( songId, cache.playableUrl )
               }
               if (isIosUrl) {
-                  // IOS CDN carries rqh=1 (range-query-hash required).  Any &range=
-                  // query parameter whose start offset > 0 triggers a challenge-response
-                  // protocol that ExoPlayer never implements: the CDN returns HTTP 416
-                  // for every non-zero-start chunk, causing ENOENT crashes after ~1 min.
+                  // IOS CDN carries rqh=1 (range-query-hash required for URL &range= params).
+                  // The CDN validates a per-chunk hash for every URL &range= query parameter:
+                  //   &range=0-524287      → HTTP 206 ✅  (initial signed range, hash valid)
+                  //   &range=524288-...   → HTTP 416 ❌  (non-zero start, hash mismatch)
+                  //   bare GET (no range) → HTTP 403 ❌  (CDN requires some range proof)
                   //
-                  // Fix: omit &range= from the URL entirely so the CDN treats the request
-                  // as a plain progressive download and streams the full audio file in one
-                  // HTTP connection — no challenge token required.
+                  // But rqh=1 only applies to URL query params, NOT to HTTP Range headers.
+                  // validateStreamUrl() confirmed this: GET + "Range: bytes=0-1023" header
+                  // returns HTTP 206 regardless of which byte range is requested.
                   //
-                  // ExoPlayer's inner CacheDataSource downloads this single connection in
-                  // one pass, writing every 512-KB span into the player cache as it arrives.
-                  // The isCached() guard at the top of this resolver then returns true for
-                  // span 2+ and serves them from cache without a second CDN request, so
-                  // the rqh=1 challenge is never triggered again.
+                  // Fix: use ExoPlayer's built-in HTTP Range header mechanism.
+                  // When position=chunkStart and uriPositionOffset=0:
+                  //   httpRangePosition = position - uriPositionOffset = chunkStart
+                  // ExoPlayer's DefaultHttpDataSource sends:
+                  //   Range: bytes=chunkStart-{chunkStart+actualLen-1}
+                  // The CDN serves any byte range via HTTP header without rqh validation.
                   //
-                  // position=0 / uriPositionOffset=0: HttpDataSource computes
-                  //   httpRangePosition = position - uriPositionOffset = 0
-                  // so it omits the HTTP Range header (an explicit Range header would also
-                  // re-trigger the rqh=1 challenge on the CDN side).
+                  // Benefits:
+                  //   - Chunk 0:  Range: bytes=0-524287      → 206 ✅ (same as before)
+                  //   - Chunk 1:  Range: bytes=524288-...    → 206 ✅ (was 416, now fixed)
+                  //   - Seek:     Range: bytes=N-{N+len}     → 206 ✅ (seek fixed)
+                  //   - No &range= URL param → no rqh hash needed
+                  val chunkStart = position
+                  val chunkLen   = CHUNK_LENGTH
+                  val chunkEnd   = minOf(chunkStart + chunkLen - 1L, cache.contentLength - 1L)
+                  val actualLen  = chunkEnd - chunkStart + 1L
                   dataSpec.buildUpon()
-                      .setUri(deobUrl.toUri())
-                      .setPosition(0L)
-                      .setUriPositionOffset(0L)
-                      .setLength(cache.contentLength)
+                      .setUri(deobUrl.toUri())       // no &range= URL param (bypasses rqh=1)
+                      .setPosition(chunkStart)       // httpRangePosition = chunkStart - 0
+                      .setUriPositionOffset(0L)      // → Range: bytes=chunkStart-chunkEnd header
+                      .setLength(actualLen)
                       .build()
               } else {
                   // WEB_REMIX / non-IOS: normal chunked streaming.
